@@ -7,9 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct Config {
     /// Bluetooth MAC address (e.g. "AA:BB:CC:DD:EE:FF"). Empty => auto-detect paired UP6.
     pub mac: Option<String>,
-    /// Turn charging OFF when voltage >= this value (mV). Default: 4050 mV (~80%).
+    /// Turn charging OFF when voltage >= this value (mV). Default: 3980 mV (~80% before UP6 USB-DAC CV knee ~4032-4042 mV).
     pub charge_off_mv: u16,
-    /// Turn charging ON when voltage <= this value (mV). Default: 3750 mV (~30%).
+    /// Turn charging ON when voltage <= this value (mV). Default: 3720 mV (~30% under USB-DAC load).
     pub charge_on_mv: u16,
     /// Polling interval while discharging (Charging OFF), in seconds. Default: 1200s (20 min).
     pub poll_discharge_secs: u64,
@@ -17,6 +17,11 @@ pub struct Config {
     pub poll_charge_secs: u64,
     /// Retry interval when UP6 is unreachable/offline, in seconds. Default: 300s (5 min).
     pub poll_offline_secs: u64,
+    /// Auto-stop charging if voltage plateaus (spread <= charge_stall_delta_mv) for this many
+    /// consecutive charging polls while above charge_on_mv + 150 mV. Set 0 to disable. Default: 3.
+    pub charge_stall_polls: usize,
+    /// Max voltage spread (mV) considered a CV plateau during charging. Default: 6 mV.
+    pub charge_stall_delta_mv: u16,
     /// Show Windows tray balloon notification when toggling charging state.
     pub notify: bool,
     /// Start with automatic charge guard enabled.
@@ -27,11 +32,13 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             mac: None,
-            charge_off_mv: 4050,
-            charge_on_mv: 3750,
+            charge_off_mv: 3980,
+            charge_on_mv: 3720,
             poll_discharge_secs: 1200, // 20 minutes
             poll_charge_secs: 600,     // 10 minutes
             poll_offline_secs: 300,    // 5 minutes
+            charge_stall_polls: 3,     // 3 consecutive flat polls => CV plateau auto-cutoff
+            charge_stall_delta_mv: 6,
             notify: true,
             auto_guard: true,
         }
@@ -116,6 +123,16 @@ impl Config {
                         cfg.poll_offline_secs = n.max(30);
                     }
                 }
+                "charge_stall_polls" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        cfg.charge_stall_polls = n;
+                    }
+                }
+                "charge_stall_delta_mv" => {
+                    if let Ok(n) = val.parse::<u16>() {
+                        cfg.charge_stall_delta_mv = n.min(50);
+                    }
+                }
                 "notify" => {
                     cfg.notify = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
                 }
@@ -142,8 +159,8 @@ impl Config {
 mac = {mac}
 
 # 电池电压滞回区间（单位：毫伏 mV）
-# 当电压 >= charge_off_mv 时自动关闭充电（默认 4050 mV ≈ 80%）
-# 当电压 <= charge_on_mv  时自动开启充电（默认 3750 mV ≈ 30%）
+# 实测 UP6 在 USB DAC 负载下充电至 ~4032-4042 mV 进入 CV 恒压平台，
+# 因此默认上限设为 3980 mV（约 80%，在进入恒压平台前停充），下限 3720 mV（约 30%）
 charge_off_mv = {off}
 charge_on_mv = {on}
 
@@ -154,6 +171,10 @@ charge_on_mv = {on}
 poll_discharge_secs = {p_dis}
 poll_charge_secs = {p_chg}
 poll_offline_secs = {p_off}
+
+# 恒压平台兜底防过充：充电时若高电压下连续 N 次巡检电压波动 <= delta mV，自动断充（设为 0 关闭）
+charge_stall_polls = {stall_n}
+charge_stall_delta_mv = {stall_d}
 
 # 自动切换充电状态时是否弹出 Windows 托盘通知 (true / false)
 notify = {notify}
@@ -167,6 +188,8 @@ auto_guard = {auto_guard}
             p_dis = self.poll_discharge_secs,
             p_chg = self.poll_charge_secs,
             p_off = self.poll_offline_secs,
+            stall_n = self.charge_stall_polls,
+            stall_d = self.charge_stall_delta_mv,
             notify = self.notify,
             auto_guard = self.auto_guard,
         );
@@ -183,6 +206,20 @@ auto_guard = {auto_guard}
         } else {
             None
         }
+    }
+
+    /// Detect CV plateau (battery stopped climbing at its charging ceiling) so charging
+    /// can never get stuck ON even if `charge_off_mv` is configured above the hardware ceiling.
+    pub fn is_charge_plateau(&self, recent_charging_mvs: &[u16]) -> bool {
+        if self.charge_stall_polls < 2 || recent_charging_mvs.len() < self.charge_stall_polls {
+            return false;
+        }
+        let window = &recent_charging_mvs[recent_charging_mvs.len() - self.charge_stall_polls..];
+        let min_v = *window.iter().min().unwrap();
+        let max_v = *window.iter().max().unwrap();
+        // Only trigger plateau cutoff once voltage is well above charge_on_mv (avoids early-charge dip)
+        let floor_mv = self.charge_on_mv.saturating_add(150);
+        min_v >= floor_mv && max_v.saturating_sub(min_v) <= self.charge_stall_delta_mv
     }
 }
 
@@ -250,14 +287,28 @@ mod tests {
 
     #[test]
     fn test_hysteresis_logic() {
-        let cfg = Config::default(); // 3750..4050
-        assert_eq!(cfg.decide_charging(4150, true), Some(false));
-        assert_eq!(cfg.decide_charging(4050, true), Some(false));
-        assert_eq!(cfg.decide_charging(4050, false), None);
-        assert_eq!(cfg.decide_charging(3900, true), None);
-        assert_eq!(cfg.decide_charging(3900, false), None);
-        assert_eq!(cfg.decide_charging(3750, false), Some(true));
+        let cfg = Config::default(); // 3720..3980
+        assert_eq!(cfg.decide_charging(4040, true), Some(false));
+        assert_eq!(cfg.decide_charging(3980, true), Some(false));
+        assert_eq!(cfg.decide_charging(3980, false), None);
+        assert_eq!(cfg.decide_charging(3850, true), None);
+        assert_eq!(cfg.decide_charging(3850, false), None);
+        assert_eq!(cfg.decide_charging(3720, false), Some(true));
         assert_eq!(cfg.decide_charging(3700, true), None);
+    }
+
+    #[test]
+    fn test_plateau_detector() {
+        let cfg = Config::default(); // stall_polls=3, delta=6, floor=3870
+        // Still climbing in CC phase
+        assert!(!cfg.is_charge_plateau(&[3924, 3978, 4032]));
+        // Transition into CV
+        assert!(!cfg.is_charge_plateau(&[3978, 4032, 4036]));
+        // Real UP6 overnight plateau: 4036 -> 4040 -> 4040 -> 4042
+        assert!(cfg.is_charge_plateau(&[4036, 4040, 4040]));
+        assert!(cfg.is_charge_plateau(&[4040, 4040, 4042]));
+        // Low voltage flat reading must NOT trigger plateau cutoff
+        assert!(!cfg.is_charge_plateau(&[3730, 3732, 3731]));
     }
 
     #[test]

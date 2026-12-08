@@ -750,16 +750,24 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
     let mut cfg = Config::load_or_create();
     let mut auto_guard = cfg.auto_guard;
     let mut cached_addr: Option<u64> = None;
+    let mut charging_history: Vec<u16> = Vec::new();
 
     append_log(&format!(
-        "UP6 Battery Guard 启动 | 阈值={}..{}mV | 轮询=放电{}s/充电{}s | 自动托管={}",
-        cfg.charge_on_mv, cfg.charge_off_mv, cfg.poll_discharge_secs, cfg.poll_charge_secs, auto_guard
+        "UP6 Battery Guard 启动 | 阈值={}..{}mV | 平台兜底={}次(Δ<={}mV) | 轮询=放电{}s/充电{}s | 自动托管={}",
+        cfg.charge_on_mv,
+        cfg.charge_off_mv,
+        cfg.charge_stall_polls,
+        cfg.charge_stall_delta_mv,
+        cfg.poll_discharge_secs,
+        cfg.poll_charge_secs,
+        auto_guard
     ));
 
     let run_check = |cfg: &Config,
                      auto_guard: bool,
                      force: Option<bool>,
-                     cached_addr: &mut Option<u64>|
+                     cached_addr: &mut Option<u64>,
+                     charging_history: &mut Vec<u16>|
      -> (Result<Up6Status, String>, Option<(String, String)>) {
         let addr = match *cached_addr {
             Some(a) => a,
@@ -786,6 +794,7 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
 
         let mut balloon: Option<(String, String)> = None;
         let final_status = if let Some(target_on) = force {
+            charging_history.clear();
             match sess.set_charging(target_on) {
                 Ok(st) => {
                     append_log(&format!(
@@ -811,8 +820,23 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
         } else {
             match sess.query_status() {
                 Ok(st) => {
+                    if st.charging {
+                        charging_history.push(st.voltage_mv);
+                        if charging_history.len() > 16 {
+                            charging_history.remove(0);
+                        }
+                    } else {
+                        charging_history.clear();
+                    }
+
                     if auto_guard {
-                        if let Some(target_on) = cfg.decide_charging(st.voltage_mv, st.charging) {
+                        let threshold_action = cfg.decide_charging(st.voltage_mv, st.charging);
+                        let plateau_cutoff = threshold_action.is_none()
+                            && st.charging
+                            && cfg.is_charge_plateau(charging_history);
+
+                        if let Some(target_on) = threshold_action {
+                            charging_history.clear();
                             match sess.set_charging(target_on) {
                                 Ok(new_st) => {
                                     append_log(&format!(
@@ -828,6 +852,37 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
                                                 "电压 {:.3}V，已自动{}充电",
                                                 new_st.voltage_mv as f32 / 1000.0,
                                                 if new_st.charging { "开启" } else { "关闭" }
+                                            ),
+                                        ));
+                                    }
+                                    Ok(new_st)
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else if plateau_cutoff {
+                            let recent = charging_history
+                                .iter()
+                                .rev()
+                                .take(cfg.charge_stall_polls)
+                                .rev()
+                                .copied()
+                                .collect::<Vec<_>>();
+                            charging_history.clear();
+                            match sess.set_charging(false) {
+                                Ok(new_st) => {
+                                    append_log(&format!(
+                                        "恒压平台兜底触发: 连续{}次停涨 {:?}mV -> 充电 OFF (验证={}, {}mV)",
+                                        cfg.charge_stall_polls,
+                                        recent,
+                                        if new_st.charging { "ON" } else { "OFF" },
+                                        new_st.voltage_mv
+                                    ));
+                                    if cfg.notify {
+                                        balloon = Some((
+                                            "Shanling UP6 恒压平台断充".to_string(),
+                                            format!(
+                                                "电压已在 {:.3}V 平台期停涨，已自动关闭充电",
+                                                new_st.voltage_mv as f32 / 1000.0
                                             ),
                                         ));
                                     }
@@ -862,7 +917,13 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
 
     let mut next_force: Option<bool> = None;
     loop {
-        let (res, balloon) = run_check(&cfg, auto_guard, next_force.take(), &mut cached_addr);
+        let (res, balloon) = run_check(
+            &cfg,
+            auto_guard,
+            next_force.take(),
+            &mut cached_addr,
+            &mut charging_history,
+        );
         let next_wait_secs = match &res {
             Ok(st) => {
                 if st.charging {

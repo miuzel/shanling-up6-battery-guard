@@ -118,10 +118,33 @@ pub struct Up6Status {
 
 impl Up6Status {
     /// Approximate percentage for display only (hysteresis control uses exact mV).
+    /// Calibrated against real Shanling UP6 USB-DAC discharge/charge curve
+    /// (CV plateau ~4040 mV under USB-DAC load, ~4150-4195 mV idle/BT).
     pub fn approx_percent(&self) -> u8 {
-        // Typical single-cell Li-ion discharge/charge curve approximation: 3400mV (0%) .. 4200mV (100%)
-        let clamped = self.voltage_mv.clamp(3400, 4200) as u32;
-        (((clamped - 3400) * 100) / 800) as u8
+        const POINTS: &[(u16, u16)] = &[
+            (3400, 0),
+            (3600, 15),
+            (3720, 30),
+            (3820, 50),
+            (3920, 70),
+            (3980, 82),
+            (4040, 95),
+            (4140, 100),
+        ];
+        let v = self.voltage_mv;
+        if v <= POINTS[0].0 {
+            return 0;
+        }
+        for w in POINTS.windows(2) {
+            let (v0, p0) = w[0];
+            let (v1, p1) = w[1];
+            if v <= v1 {
+                let num = (v - v0) as u32 * (p1 - p0) as u32;
+                let den = (v1 - v0) as u32;
+                return (p0 as u32 + (num + den / 2) / den) as u8;
+            }
+        }
+        100
     }
 }
 
@@ -430,6 +453,16 @@ mod tests {
     fn test_mac_roundtrip() {
         let addr = parse_mac("AA:BB:CC:DD:EE:FF").unwrap();
         assert_eq!(format_mac(addr), "AA:BB:CC:DD:EE:FF");
+    }
+
+    #[test]
+    fn test_approx_percent_calibrated() {
+        let mk = |mv| Up6Status { voltage_mv: mv, charging: false, api_version: (0, 0, 3) };
+        assert_eq!(mk(3400).approx_percent(), 0);
+        assert_eq!(mk(3720).approx_percent(), 30);
+        assert_eq!(mk(3980).approx_percent(), 82);
+        assert_eq!(mk(4040).approx_percent(), 95);
+        assert_eq!(mk(4194).approx_percent(), 100);
     }
 
     #[test]
