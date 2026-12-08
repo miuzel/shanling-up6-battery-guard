@@ -1,0 +1,31 @@
+# Local APK & firmware captures (NEVER commit)
+*.apk
+*.xapk
+*.pcap
+*.pcapng
+btsnoop_hci.log
+
+# Local binaries, runtime config, and logs
+*.exe
+*.dll
+*.pdb
+*.log
+*.log.old
+config.ini
+
+# Rust build artifacts
+target/
+**/target/
+Cargo.lock
+
+# Python cache
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
