@@ -2,6 +2,9 @@
 name = "up6-battery-guard"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+description = "Lightweight Windows system tray battery guard for Shanling UP6 (USB DAC + Qualcomm GAIA RFCOMM)"
+repository = "https://github.com/miuzel/shanling-up6-battery-guard"
 
 [profile.release]
 opt-level = "s"

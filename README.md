@@ -1,44 +1,68 @@
 # Shanling UP6 Battery Guard
 
-极轻量的 Windows 系统托盘守护程序（纯 Rust 零外部依赖，单文件约 **237 KB**），用于在 **USB DAC 有线听歌** 时自动将山灵 **Shanling UP6** 的电芯电压维持在 **3.75V – 4.05V**（约 30%–80%）的健康区间，延长锂电池循环寿命且**完全不断 USB 音频流**。
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#)
+[![Built with Rust](https://img.shields.io/badge/Rust-Zero%20Dependencies-orange.svg)](up6-battery-guard/Cargo.toml)
 
-## 目录结构
+专为 **山灵 Shanling UP6** 桌面有线 USB DAC 场景打造的极轻量 Windows 系统托盘电池保姆程序（纯 Rust 零外部 crate 依赖，单文件约 **237 KB**）。
 
-```text
-.
-├── up6-battery-guard/     # 纯 Rust 零依赖 Windows 系统托盘守护程序源码
-│   ├── Cargo.toml
-│   └── src/
-│       ├── main.rs        # 入口与 CLI 调试模式 (--status / --once / --charge-on / --charge-off)
-│       ├── gaia.rs        # Winsock2 Bluetooth RFCOMM + 高通 GAIA 协议实现
-│       ├── config.rs      # config.ini 配置解析、电压滞回策略与日志轮转
-│       └── tray.rs        # 原生 Win32 系统托盘、动态电池图标、右键菜单与开机自启
-└── tools/                 # 零依赖 Python 硬件探测与协议验证脚本
-    ├── up6_gaia_probe.py  # UP6 GAIA 电压查询与充电开关 CLI 探针
-    ├── probe_bt_classic.py# Windows 已配对蓝牙设备枚举
-    ├── probe_devices.py   # Windows USB / HID / 蓝牙设备节点枚举
-    ├── probe_shanling_hid.py # UP6 USB HID 描述符与 Report Caps 检查
-    └── probe_up6_hid_ro.py   # UP6 USB HID 只读探针（用于确认 HID 不承载控电协议）
-```
+在保持 **USB-C 有线无损音频全程不断流** 的前提下，自动将 UP6 内部锂电池电芯电压维持在 **3.75 V – 4.05 V**（约 30%–80%）的健康区间，避免长期插电满充鼓包与衰减。
 
-## 协议与共存原理
+---
 
-1. **控制协议（Qualcomm GAIA over Bluetooth RFCOMM SPP）**：
-   - 服务 UUID：`00001101-0000-1000-8000-00805f9b34fb`（兼容 GAIA `00001107-d102-11e1-9b23-00025b00a5a5`）
-   - 帧格式（大端，Vendor ID = `0x000A`，无校验位）：
-     `FF 01 00 <len> 00 0A <cmd_hi> <cmd_lo> [payload...]`
-   - 核心指令：
-     - `0x0302`：查询实时电芯电压（ACK `payload[1..2]` 为大端 uint16 毫伏值 `mV`）
-     - `0x0284`：查询当前充电开关状态（ACK `payload[1]`：`0x01`=开 / `0x00`=关）
-     - `0x0204`：设置充电开关（`[0x01]` 开充电 / `[0x00]` 关充电）
-     - `0x0300`：查询 GAIA API 版本
-2. **USB-C 有线音频 + 蓝牙控电无感共存**：
-   - 在 Windows 蓝牙设置中完成与 **Shanling UP6** 的配对后，打开旧版控制面板的 **设备和打印机**（`Win+R` 运行 `shell:::{A8A91A66-3A7D-4424-8D24-04E180695C7A}`），右键 **Shanling UP6 → 属性 → 服务**，**取消勾选** `音频接收器`、`免提电话`、`远程控制`。
-   - 这样 UP6 会稳定保持在 **USB DAC 声卡模式**（XMOS XU316 无损有线音频）；本程序只在轮询时刻按需建立毫秒级 RFCOMM SPP 短连接并在查完后立刻断开，**零断流、零常驻占线**。
+## 为什么需要它？
+
+将 UP6 长期插在电脑上当桌面 USB 解码耳放时，如果一直保持 USB 充电开启，电芯会长期处于 **4.15 V – 4.20 V** 满电高压浮充状态，加速锂电池老化与鼓包。
+
+本程序通过读取 UP6 的**精确电芯电压（mV）**并自动控制 PMIC 充电开关，实现滞回保护闭环：
+
+- 当电芯电压 **≥ 4050 mV**（约 80%）：自动下发关闭充电指令，切断充电回路；
+- 当电芯电压 **≤ 3750 mV**（约 30%）：自动下发开启充电指令，恢复充电；
+- 处于 **3750 mV – 4050 mV** 区间内：保持当前状态，避免频繁充放切换。
+
+---
+
+## 核心特性
+
+- **零外部依赖、单文件极轻量**：纯 Rust 直接调用原生 Win32 API（Winsock2 / BluetoothApis / Shell32 / GDI32），无运行时依赖，无黑框控制台，Release 体积仅 ~237 KB。
+- **USB 音频与蓝牙控电无感共存**：音频继续走 XMOS XU316 有线 USB-C；控电仅在轮询时刻按需发起毫秒级蓝牙 RFCOMM SPP 短连接，查完立刻关闭 Socket，**零断流、零常驻占线**。
+- **精确电压滞回 + 自适应轮询**：
+  - 放电中（充电关）：默认每 **20 分钟**（`1200s`）巡检一次
+  - 充电中（充电开）：默认每 **10 分钟**（`600s`）巡检一次
+  - 设备离线重试：默认每 **5 分钟**（`300s`）重试一次
+- **原生 Windows 系统托盘**：
+  - 动态绘制电池状态图标（绿 = 健康放电、蓝带闪电 = 充电中、橙 = 超出设定区间、灰 = 离线）
+  - 悬停显示实时电压、约估电量、充电状态与更新时间；双击立即检测
+  - 右键菜单支持：立即检测（重载 `config.ini`）、开启/暂停自动托管、手动开/关充电、开机自启动（`HKCU\...\Run`）、打开配置文件、查看日志、退出
+  - 内置单实例互斥锁，支持 `explorer.exe` 重启后自动重建托盘图标
+
+---
+
+## 前置准备（一次性设置，实现 USB 不断流）
+
+UP6 固件默认**蓝牙音频优先**：如果 Windows 连上了 UP6 的蓝牙音频（A2DP/HFP），UP6 会自动切出 USB DAC 模式。只需禁用蓝牙音频服务、保留配对即可完美共存：
+
+1. 在 Windows **设置 → 蓝牙和其他设备** 中与 **Shanling UP6** 完成配对，配对后点击**断开连接**（**不要删除配对**）。
+2. 按 `Win + R` 打开旧版 **设备和打印机**：
+   ```text
+   shell:::{A8A91A66-3A7D-4424-8D24-04E180695C7A}
+   ```
+3. 右键 **Shanling UP6 → 属性 → 服务**，**取消勾选**：
+   - `音频接收器`（Audio Sink / A2DP）
+   - `免提电话`（Hands-Free / HFP）
+   - `远程控制`（AVRCP）
+   点击确定保存。
+4. 通过 USB-C 将 UP6 接入电脑（保持在 **USB DAC 声卡模式**）。
+
+此后无需在 Windows 蓝牙设置里手动“连接”，`up6-battery-guard.exe` 会在需要时直接按 SPP UUID 与 UP6 通信。
+
+---
 
 ## 快速开始
 
 ### 1. 从源码编译（Windows MSVC）
+
+前置依赖：Rust 工具链（`x86_64-pc-windows-msvc`）与 Visual Studio Build Tools（C++ 链接器与 Windows SDK）。
 
 ```powershell
 cd up6-battery-guard
@@ -46,24 +70,107 @@ cargo test
 cargo build --release
 ```
 
-编译产物位于 `up6-battery-guard\target\release\up6-battery-guard.exe`。
+编译产物位于 `up6-battery-guard\target\release\up6-battery-guard.exe`，可复制到任意目录独立运行。
 
-### 2. 运行与托盘交互
+### 2. 托盘常驻运行
 
-- 双击运行 `up6-battery-guard.exe`（无控制台黑框，常驻任务栏托盘）。
-- 首次运行会自动在 `.exe` 同目录生成 `config.ini`：
-  - **电压滞回区间**：`>= 4050 mV` 自动关充电，`<= 3750 mV` 自动开充电
-  - **自适应轮询**：放电中（充电关）默认 **20 分钟**（`1200s`），充电中（充电开）默认 **10 分钟**（`600s`），离线重试默认 **5 分钟**（`300s`）
-- **托盘操作**：
-  - 悬停：查看实时电压、约估电量、充电状态与更新时间
-  - 双击：立即检测并刷新
-  - 右键菜单：立即检测（重载配置）、自动控电托管开关、手动开/关充电、开机自启动、打开 `config.ini`、查看运行日志、退出
+直接双击运行 `up6-battery-guard.exe`，程序将在右下角系统托盘静默启动，并在同目录自动生成默认配置文件 `config.ini`。
 
-### 3. CLI 调试模式
+### 3. 配置文件说明（`config.ini`）
+
+```ini
+# UP6 蓝牙 MAC 地址（留空则自动从 Windows 已配对设备中识别 Shanling UP6）
+mac =
+
+# 电池电压滞回区间（单位：毫伏 mV）
+# >= charge_off_mv 自动关闭充电（默认 4050 mV ≈ 80%）
+# <= charge_on_mv  自动开启充电（默认 3750 mV ≈ 30%）
+charge_off_mv = 4050
+charge_on_mv = 3750
+
+# 自适应轮询间隔（单位：秒）
+poll_discharge_secs = 1200   # 放电中：20 分钟
+poll_charge_secs = 600       # 充电中：10 分钟
+poll_offline_secs = 300      # 离线重试：5 分钟
+
+# 自动切换充电状态时是否弹出 Windows 托盘通知
+notify = true
+
+# 启动时是否开启自动托管
+auto_guard = true
+```
+
+修改 `config.ini` 后，在托盘右键点击 **「立即检测 (刷新配置)」** 即可生效，无需重启。
+
+### 4. CLI 命令行调试模式
+
+同一可执行文件也支持命令行单次执行（在 PowerShell 中通过 `| Out-String` 等待 GUI 子系统进程输出）：
 
 ```powershell
+# 查看当前电压与充电状态
 .\up6-battery-guard.exe --status | Out-String
+
+# 按 config.ini 规则执行一次自动判断并退出
 .\up6-battery-guard.exe --once | Out-String
+
+# 手动开 / 关充电
 .\up6-battery-guard.exe --charge-on | Out-String
 .\up6-battery-guard.exe --charge-off | Out-String
+
+# 手动指定蓝牙 MAC
+.\up6-battery-guard.exe --mac AA:BB:CC:DD:EE:FF --status | Out-String
 ```
+
+---
+
+## UP6 控制协议笔记
+
+UP6 内部采用 **XMOS XU316（USB Audio）+ Qualcomm QCC5125（蓝牙与整机 PMIC/菜单主控）** 双芯片架构。实测确认 UP6 的 USB HID 接口（`VID=0x20B1, PID=0x301F, MI_03`）不承载电池/充电控制指令，官方控制统一走 **Qualcomm GAIA over Bluetooth RFCOMM SPP**：
+
+- **RFCOMM Service UUID**：`00001101-0000-1000-8000-00805f9b34fb`（兼容 GAIA `00001107-d102-11e1-9b23-00025b00a5a5`）
+- **帧结构**（Big-Endian，Vendor ID = `0x000A`，无校验字节）：
+  ```text
+  FF 01 00 <payload_len> 00 0A <cmd_hi> <cmd_lo> [payload...]
+  ```
+- **核心指令表**：
+
+| 功能 | Command ID | 请求报文（Hex） | ACK 回复解析（`cmd \| 0x8000`） |
+| --- | --- | --- | --- |
+| 查询电池电压 (mV) | `0x0302` | `FF 01 00 00 00 0A 03 02` | `payload[0]=0x00`，`payload[1..2]` 为大端 uint16 毫伏值 |
+| 查询充电开关状态 | `0x0284` | `FF 01 00 00 00 0A 02 84` | `payload[0]=0x00`，`payload[1]`：`0x01`=开 / `0x00`=关 |
+| 开启 USB 充电 | `0x0204` | `FF 01 00 01 00 0A 02 04 01` | `payload[0]=0x00` 表示成功 |
+| 关闭 USB 充电 | `0x0204` | `FF 01 00 01 00 0A 02 04 00` | `payload[0]=0x00` 表示成功 |
+| 查询 API 版本 | `0x0300` | `FF 01 00 00 00 0A 03 00` | `payload[1..3]` 为 `major.minor.patch` |
+
+---
+
+## 目录结构
+
+```text
+.
+├── LICENSE                   # MIT 开源协议
+├── README.md                 # 项目文档
+├── up6-battery-guard/        # 纯 Rust 零依赖 Windows 系统托盘守护程序
+│   ├── Cargo.toml
+│   └── src/
+│       ├── main.rs           # 入口与 CLI 模式
+│       ├── gaia.rs           # Winsock2 RFCOMM + GAIA 协议客户端
+│       ├── config.rs         # 配置解析、电压滞回策略与日志轮转
+│       └── tray.rs           # 原生 Win32 托盘、动态图标、菜单与开机自启
+└── tools/                    # 零依赖 Python 硬件探测与协议验证脚本
+    ├── up6_gaia_probe.py     # UP6 GAIA 电压查询与充断电验证 CLI
+    ├── probe_bt_classic.py   # Windows 已配对蓝牙经典设备扫描
+    ├── probe_devices.py      # Windows USB / HID / 蓝牙设备枚举
+    ├── probe_shanling_hid.py # UP6 USB HID 描述符与 Report Caps 读取
+    └── probe_up6_hid_ro.py   # UP6 USB HID 只读验证脚本
+```
+
+---
+
+## 免责声明
+
+本项目为个人研究与自用工具，与山灵（Shanling）官方无任何关联。所有控制指令均在真实设备（Shanling UP6）上验证，但固件更新可能导致协议变化，使用风险由使用者自行承担。
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
