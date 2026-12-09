@@ -26,6 +26,8 @@ const NIF_ICON: u32 = 0x00000002;
 const NIF_TIP: u32 = 0x00000004;
 const NIF_INFO: u32 = 0x00000010;
 const NIIF_INFO: u32 = 0x00000001;
+const NIIF_WARNING: u32 = 0x00000002;
+const NIIF_ERROR: u32 = 0x00000003;
 
 const MF_STRING: u32 = 0x00000000;
 const MF_GRAYED: u32 = 0x00000001;
@@ -53,6 +55,7 @@ const IDM_TOGGLE_AUTOSTART: usize = 1005;
 const IDM_OPEN_CONFIG: usize = 1006;
 const IDM_OPEN_LOG: usize = 1007;
 const IDM_EXIT: usize = 1008;
+const IDM_TOGGLE_SILENT_ROUTINE: usize = 1009;
 
 #[repr(C)]
 struct Point {
@@ -263,7 +266,15 @@ enum WorkerCmd {
     CheckNow,
     ForceCharge(bool),
     SetAutoGuard(bool),
+    SetSilentRoutine(bool),
     Quit,
+}
+
+#[derive(Debug, Clone)]
+struct BalloonNotice {
+    title: String,
+    body: String,
+    flags: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -273,7 +284,7 @@ struct AppSnapshot {
     last_checked: String,
     auto_guard: bool,
     cfg: Config,
-    pending_balloon: Option<(String, String)>,
+    pending_balloon: Option<BalloonNotice>,
 }
 
 struct UiContext {
@@ -553,11 +564,11 @@ fn update_tray_icon(hwnd: *mut c_void, add: bool) {
     nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     copy_wide_into(&mut nid.sz_tip, &tip);
 
-    if let Some((title, body)) = balloon {
+    if let Some(notice) = balloon {
         nid.u_flags |= NIF_INFO;
-        nid.dw_info_flags = NIIF_INFO;
-        copy_wide_into(&mut nid.sz_info_title, &title);
-        copy_wide_into(&mut nid.sz_info, &body);
+        nid.dw_info_flags = notice.flags;
+        copy_wide_into(&mut nid.sz_info_title, &notice.title);
+        copy_wide_into(&mut nid.sz_info, &notice.body);
     }
 
     unsafe {
@@ -591,7 +602,7 @@ fn show_context_menu(hwnd: *mut c_void) {
     let Some(ctx) = UI_CTX.get() else {
         return;
     };
-    let (header1, header2, auto_guard) = {
+    let (header1, header2, auto_guard, silent_routine) = {
         let snap = ctx.snapshot.lock().unwrap();
         let h1 = match snap.status {
             Some(st) => format!(
@@ -609,7 +620,7 @@ fn show_context_menu(hwnd: *mut c_void) {
             snap.cfg.poll_discharge_secs / 60,
             snap.cfg.poll_charge_secs / 60
         );
-        (h1, h2, snap.auto_guard)
+        (h1, h2, snap.auto_guard, snap.cfg.silent_routine)
     };
     let autostart = is_autostart_enabled();
 
@@ -632,6 +643,11 @@ fn show_context_menu(hwnd: *mut c_void) {
             MF_STRING | if auto_guard { MF_CHECKED } else { 0 },
             IDM_TOGGLE_AUTO,
             "自动控电托管",
+        );
+        add_item(
+            MF_STRING | if silent_routine { MF_CHECKED } else { 0 },
+            IDM_TOGGLE_SILENT_ROUTINE,
+            "日常切换静默 (仅弹异常告警)",
         );
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
 
@@ -696,6 +712,17 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, wparam: usize, l
                         };
                         let _ = ctx.tx.send(WorkerCmd::SetAutoGuard(next));
                     }
+                    IDM_TOGGLE_SILENT_ROUTINE => {
+                        let next = {
+                            let mut snap = ctx.snapshot.lock().unwrap();
+                            snap.cfg.silent_routine = !snap.cfg.silent_routine;
+                            snap.cfg.silent_routine
+                        };
+                        if let Err(e) = Config::persist_bool_setting(&Config::config_path(), "silent_routine", next) {
+                            append_log(&format!("保存 silent_routine 失败: {e}"));
+                        }
+                        let _ = ctx.tx.send(WorkerCmd::SetSilentRoutine(next));
+                    }
                     IDM_FORCE_ON => {
                         let _ = ctx.tx.send(WorkerCmd::ForceCharge(true));
                     }
@@ -746,29 +773,40 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, wparam: usize, l
     }
 }
 
+#[derive(Default)]
+struct AlertTracker {
+    ever_online: bool,
+    consecutive_failures: u32,
+    offline_alerted: bool,
+    low_voltage_alerted: bool,
+}
+
 fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<WorkerCmd>) {
     let mut cfg = Config::load_or_create();
     let mut auto_guard = cfg.auto_guard;
     let mut cached_addr: Option<u64> = None;
     let mut charging_history: Vec<u16> = Vec::new();
+    let mut alerts = AlertTracker::default();
 
     append_log(&format!(
-        "UP6 Battery Guard 启动 | 阈值={}..{}mV | 平台兜底={}次(Δ<={}mV) | 轮询=放电{}s/充电{}s | 自动托管={}",
+        "UP6 Battery Guard 启动 | 阈值={}..{}mV | 平台兜底={}次(Δ<={}mV) | 轮询=放电{}s/充电{}s | 自动托管={} | 日常静默={}",
         cfg.charge_on_mv,
         cfg.charge_off_mv,
         cfg.charge_stall_polls,
         cfg.charge_stall_delta_mv,
         cfg.poll_discharge_secs,
         cfg.poll_charge_secs,
-        auto_guard
+        auto_guard,
+        cfg.silent_routine
     ));
 
     let run_check = |cfg: &Config,
                      auto_guard: bool,
                      force: Option<bool>,
                      cached_addr: &mut Option<u64>,
-                     charging_history: &mut Vec<u16>|
-     -> (Result<Up6Status, String>, Option<(String, String)>) {
+                     charging_history: &mut Vec<u16>,
+                     alerts: &mut AlertTracker|
+     -> (Result<Up6Status, String>, Option<BalloonNotice>) {
         let addr = match *cached_addr {
             Some(a) => a,
             None => match resolve_target_addr(cfg.mac.as_deref()) {
@@ -792,7 +830,7 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
             }
         };
 
-        let mut balloon: Option<(String, String)> = None;
+        let mut balloon: Option<BalloonNotice> = None;
         let final_status = if let Some(target_on) = force {
             charging_history.clear();
             match sess.set_charging(target_on) {
@@ -803,19 +841,42 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
                         if st.charging { "ON" } else { "OFF" },
                         st.voltage_mv
                     ));
-                    if cfg.notify {
-                        balloon = Some((
-                            "Shanling UP6 手动控电".to_string(),
-                            format!(
+                    if st.charging != target_on {
+                        if cfg.notify {
+                            balloon = Some(BalloonNotice {
+                                title: "Shanling UP6 控电验证异常".to_string(),
+                                body: format!(
+                                    "请求充电={}，但回读仍为={} ({:.3}V)",
+                                    if target_on { "开" } else { "关" },
+                                    if st.charging { "开" } else { "关" },
+                                    st.voltage_mv as f32 / 1000.0
+                                ),
+                                flags: NIIF_ERROR,
+                            });
+                        }
+                    } else if cfg.notify && !cfg.silent_routine {
+                        balloon = Some(BalloonNotice {
+                            title: "Shanling UP6 手动控电".to_string(),
+                            body: format!(
                                 "已{}充电 | 当前电压: {:.3}V",
                                 if st.charging { "开启" } else { "关闭" },
                                 st.voltage_mv as f32 / 1000.0
                             ),
-                        ));
+                            flags: NIIF_INFO,
+                        });
                     }
                     Ok(st)
                 }
-                Err(e) => Err(e),
+                Err(e) => {
+                    if cfg.notify {
+                        balloon = Some(BalloonNotice {
+                            title: "Shanling UP6 控电指令失败".to_string(),
+                            body: e.clone(),
+                            flags: NIIF_ERROR,
+                        });
+                    }
+                    Err(e)
+                }
             }
         } else {
             match sess.query_status() {
@@ -845,19 +906,42 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
                                         if target_on { "ON" } else { "OFF" },
                                         if new_st.charging { "ON" } else { "OFF" }
                                     ));
-                                    if cfg.notify {
-                                        balloon = Some((
-                                            "Shanling UP6 电池保护".to_string(),
-                                            format!(
+                                    if new_st.charging != target_on {
+                                        if cfg.notify {
+                                            balloon = Some(BalloonNotice {
+                                                title: "Shanling UP6 控电验证异常".to_string(),
+                                                body: format!(
+                                                    "自动切换充电={} 失败，回读仍为={} ({:.3}V)",
+                                                    if target_on { "开" } else { "关" },
+                                                    if new_st.charging { "开" } else { "关" },
+                                                    new_st.voltage_mv as f32 / 1000.0
+                                                ),
+                                                flags: NIIF_ERROR,
+                                            });
+                                        }
+                                    } else if cfg.notify && !cfg.silent_routine {
+                                        balloon = Some(BalloonNotice {
+                                            title: "Shanling UP6 电池保护".to_string(),
+                                            body: format!(
                                                 "电压 {:.3}V，已自动{}充电",
                                                 new_st.voltage_mv as f32 / 1000.0,
                                                 if new_st.charging { "开启" } else { "关闭" }
                                             ),
-                                        ));
+                                            flags: NIIF_INFO,
+                                        });
                                     }
                                     Ok(new_st)
                                 }
-                                Err(e) => Err(e),
+                                Err(e) => {
+                                    if cfg.notify {
+                                        balloon = Some(BalloonNotice {
+                                            title: "Shanling UP6 自动控电失败".to_string(),
+                                            body: e.clone(),
+                                            flags: NIIF_ERROR,
+                                        });
+                                    }
+                                    Err(e)
+                                }
                             }
                         } else if plateau_cutoff {
                             let recent = charging_history
@@ -877,18 +961,29 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
                                         if new_st.charging { "ON" } else { "OFF" },
                                         new_st.voltage_mv
                                     ));
+                                    // Always alert on CV plateau fallback (indicates ceiling below charge_off_mv)
                                     if cfg.notify {
-                                        balloon = Some((
-                                            "Shanling UP6 恒压平台断充".to_string(),
-                                            format!(
-                                                "电压已在 {:.3}V 平台期停涨，已自动关闭充电",
+                                        balloon = Some(BalloonNotice {
+                                            title: "Shanling UP6 恒压平台告警".to_string(),
+                                            body: format!(
+                                                "电压已在 {:.3}V 平台期停涨，已触发兜底断充（建议下调 charge_off_mv）",
                                                 new_st.voltage_mv as f32 / 1000.0
                                             ),
-                                        ));
+                                            flags: NIIF_WARNING,
+                                        });
                                     }
                                     Ok(new_st)
                                 }
-                                Err(e) => Err(e),
+                                Err(e) => {
+                                    if cfg.notify {
+                                        balloon = Some(BalloonNotice {
+                                            title: "Shanling UP6 兜底断充失败".to_string(),
+                                            body: e.clone(),
+                                            flags: NIIF_ERROR,
+                                        });
+                                    }
+                                    Err(e)
+                                }
                             }
                         } else {
                             append_log(&format!(
@@ -912,20 +1007,45 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
             }
         };
 
+        // Post-check anomaly alerts (critical low voltage)
+        if let Ok(st) = final_status {
+            let crit_low_mv = cfg.charge_on_mv.saturating_sub(120).min(3580);
+            if st.voltage_mv <= crit_low_mv {
+                if !alerts.low_voltage_alerted && cfg.notify && balloon.is_none() {
+                    alerts.low_voltage_alerted = true;
+                    balloon = Some(BalloonNotice {
+                        title: "Shanling UP6 电量过低告警".to_string(),
+                        body: format!(
+                            "当前电压仅 {:.3}V（充电={}），请检查 USB 供电是否充足",
+                            st.voltage_mv as f32 / 1000.0,
+                            if st.charging { "开" } else { "关" }
+                        ),
+                        flags: NIIF_WARNING,
+                    });
+                }
+            } else if st.voltage_mv > cfg.charge_on_mv {
+                alerts.low_voltage_alerted = false;
+            }
+        }
+
         (final_status, balloon)
     };
 
     let mut next_force: Option<bool> = None;
     loop {
-        let (res, balloon) = run_check(
+        let (res, mut balloon) = run_check(
             &cfg,
             auto_guard,
             next_force.take(),
             &mut cached_addr,
             &mut charging_history,
+            &mut alerts,
         );
         let next_wait_secs = match &res {
             Ok(st) => {
+                alerts.ever_online = true;
+                alerts.consecutive_failures = 0;
+                alerts.offline_alerted = false;
                 if st.charging {
                     cfg.poll_charge_secs
                 } else {
@@ -934,6 +1054,20 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
             }
             Err(e) => {
                 append_log(&format!("巡检失败: {e}"));
+                alerts.consecutive_failures = alerts.consecutive_failures.saturating_add(1);
+                if alerts.ever_online
+                    && alerts.consecutive_failures >= 2
+                    && !alerts.offline_alerted
+                    && cfg.notify
+                    && balloon.is_none()
+                {
+                    alerts.offline_alerted = true;
+                    balloon = Some(BalloonNotice {
+                        title: "Shanling UP6 连接异常".to_string(),
+                        body: format!("连续 {} 次巡检失败：{e}", alerts.consecutive_failures),
+                        flags: NIIF_WARNING,
+                    });
+                }
                 cfg.poll_offline_secs
             }
         };
@@ -965,47 +1099,50 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
             PostMessageW(hwnd_raw as *mut c_void, WM_REFRESH_UI, 0, 0);
         }
 
-        // Wait until next scheduled poll or user action
-        match rx.recv_timeout(Duration::from_secs(next_wait_secs)) {
-            Ok(WorkerCmd::CheckNow) => {
-                cfg = Config::load_or_create();
-                cached_addr = None;
+        // Wait until next scheduled poll or user action (loop handles non-polling toggles cleanly)
+        let deadline = std::time::Instant::now() + Duration::from_secs(next_wait_secs);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
             }
-            Ok(WorkerCmd::ForceCharge(on)) => {
-                // Pause auto-guard when user explicitly forces charging state? Keep auto_guard as-is
-                // unless user toggles it, OR log clearly. Here we honor the immediate action.
-                next_force = Some(on);
-            }
-            Ok(WorkerCmd::SetAutoGuard(en)) => {
-                auto_guard = en;
-                append_log(&format!("自动控电托管: {}", if en { "已开启" } else { "已暂停" }));
-                if !en {
-                    // Refresh UI immediately without forcing an immediate Bluetooth poll
+            match rx.recv_timeout(remaining) {
+                Ok(WorkerCmd::CheckNow) => {
+                    cfg = Config::load_or_create();
+                    cached_addr = None;
+                    break;
+                }
+                Ok(WorkerCmd::ForceCharge(on)) => {
+                    next_force = Some(on);
+                    break;
+                }
+                Ok(WorkerCmd::SetAutoGuard(en)) => {
+                    auto_guard = en;
+                    append_log(&format!("自动控电托管: {}", if en { "已开启" } else { "已暂停" }));
                     {
                         let mut snap = snapshot.lock().unwrap();
-                        snap.auto_guard = false;
+                        snap.auto_guard = en;
                     }
                     unsafe {
                         PostMessageW(hwnd_raw as *mut c_void, WM_REFRESH_UI, 0, 0);
                     }
-                    // Continue waiting for next tick or command
-                    match rx.recv_timeout(Duration::from_secs(next_wait_secs)) {
-                        Ok(WorkerCmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
-                        Ok(WorkerCmd::ForceCharge(on)) => next_force = Some(on),
-                        Ok(WorkerCmd::SetAutoGuard(en2)) => auto_guard = en2,
-                        Ok(WorkerCmd::CheckNow) => {
-                            cfg = Config::load_or_create();
-                            cached_addr = None;
-                        }
-                        Err(RecvTimeoutError::Timeout) => {}
+                    if en {
+                        break; // Re-evaluate immediately when re-enabling auto-guard
                     }
                 }
+                Ok(WorkerCmd::SetSilentRoutine(silent)) => {
+                    cfg.silent_routine = silent;
+                    append_log(&format!(
+                        "日常切换通知: {}",
+                        if silent { "静默(仅弹异常告警)" } else { "全部通知" }
+                    ));
+                }
+                Ok(WorkerCmd::Quit) | Err(RecvTimeoutError::Disconnected) => {
+                    append_log("UP6 Battery Guard 退出");
+                    return;
+                }
+                Err(RecvTimeoutError::Timeout) => break,
             }
-            Ok(WorkerCmd::Quit) | Err(RecvTimeoutError::Disconnected) => {
-                append_log("UP6 Battery Guard 退出");
-                break;
-            }
-            Err(RecvTimeoutError::Timeout) => {}
         }
     }
 }

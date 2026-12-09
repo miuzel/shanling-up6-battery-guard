@@ -22,8 +22,10 @@ pub struct Config {
     pub charge_stall_polls: usize,
     /// Max voltage spread (mV) considered a CV plateau during charging. Default: 6 mV.
     pub charge_stall_delta_mv: u16,
-    /// Show Windows tray balloon notification when toggling charging state.
+    /// Master switch for Windows tray notifications (false disables all notifications).
     pub notify: bool,
+    /// When true, routine charging ON/OFF switches stay silent and only abnormal alerts pop notifications.
+    pub silent_routine: bool,
     /// Start with automatic charge guard enabled.
     pub auto_guard: bool,
 }
@@ -40,6 +42,7 @@ impl Default for Config {
             charge_stall_polls: 3,     // 3 consecutive flat polls => CV plateau auto-cutoff
             charge_stall_delta_mv: 6,
             notify: true,
+            silent_routine: true,
             auto_guard: true,
         }
     }
@@ -136,6 +139,9 @@ impl Config {
                 "notify" => {
                     cfg.notify = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
                 }
+                "silent_routine" => {
+                    cfg.silent_routine = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+                }
                 "auto_guard" => {
                     cfg.auto_guard = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
                 }
@@ -176,8 +182,11 @@ poll_offline_secs = {p_off}
 charge_stall_polls = {stall_n}
 charge_stall_delta_mv = {stall_d}
 
-# 自动切换充电状态时是否弹出 Windows 托盘通知 (true / false)
+# 通知总开关：是否允许弹出 Windows 托盘通知 (true / false)
 notify = {notify}
+
+# 日常切换静默：开启后日常正常充/断电不弹通知，仅在恒压兜底/控电失败/异常低电/持续掉线等异常时告警 (true / false)
+silent_routine = {silent_routine}
 
 # 启动时是否开启自动托管 (true / false)
 auto_guard = {auto_guard}
@@ -191,6 +200,7 @@ auto_guard = {auto_guard}
             stall_n = self.charge_stall_polls,
             stall_d = self.charge_stall_delta_mv,
             notify = self.notify,
+            silent_routine = self.silent_routine,
             auto_guard = self.auto_guard,
         );
         fs::write(path, text)
@@ -220,6 +230,43 @@ auto_guard = {auto_guard}
         // Only trigger plateau cutoff once voltage is well above charge_on_mv (avoids early-charge dip)
         let floor_mv = self.charge_on_mv.saturating_add(150);
         min_v >= floor_mv && max_v.saturating_sub(min_v) <= self.charge_stall_delta_mv
+    }
+
+    /// Persist a boolean key in config.ini without losing user comments or other settings.
+    pub fn persist_bool_setting(path: &Path, key: &str, value: bool) -> std::io::Result<()> {
+        let val_str = if value { "true" } else { "false" };
+        if !path.exists() {
+            let mut def = Self::default();
+            if key == "silent_routine" {
+                def.silent_routine = value;
+            } else if key == "auto_guard" {
+                def.auto_guard = value;
+            }
+            return def.write_template(path);
+        }
+        let content = fs::read_to_string(path)?;
+        let mut found = false;
+        let mut out_lines: Vec<String> = Vec::new();
+        for line in content.lines() {
+            let code_part = line.split('#').next().unwrap_or("").trim();
+            if let Some((k, _)) = code_part.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    out_lines.push(format!("{key} = {val_str}"));
+                    found = true;
+                    continue;
+                }
+            }
+            out_lines.push(line.to_string());
+        }
+        if !found {
+            if !out_lines.last().map(|l| l.is_empty()).unwrap_or(true) {
+                out_lines.push(String::new());
+            }
+            out_lines.push(format!("{key} = {val_str}"));
+        }
+        let mut joined = out_lines.join("\n");
+        joined.push('\n');
+        fs::write(path, joined)
     }
 }
 
@@ -321,6 +368,7 @@ mod tests {
             poll_discharge_secs = 1800
             poll_charge_secs = 900
             notify = false
+            silent_routine = false
         ";
         let cfg = Config::parse(txt);
         assert_eq!(cfg.mac.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
@@ -329,5 +377,19 @@ mod tests {
         assert_eq!(cfg.poll_discharge_secs, 1800);
         assert_eq!(cfg.poll_charge_secs, 900);
         assert!(!cfg.notify);
+        assert!(!cfg.silent_routine);
+    }
+
+    #[test]
+    fn test_persist_bool_setting() {
+        let path = std::env::temp_dir().join("up6_guard_test_persist.ini");
+        let _ = fs::remove_file(&path);
+        fs::write(&path, "# header\nnotify = true\nsilent_routine = true\n").unwrap();
+        Config::persist_bool_setting(&path, "silent_routine", false).unwrap();
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.contains("# header"));
+        assert!(after.contains("silent_routine = false"));
+        assert!(!Config::parse(&after).silent_routine);
+        let _ = fs::remove_file(&path);
     }
 }
