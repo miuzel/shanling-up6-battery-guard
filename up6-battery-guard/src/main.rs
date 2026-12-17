@@ -2,6 +2,7 @@
 
 mod config;
 mod gaia;
+mod power;
 mod tray;
 
 use crate::config::Config;
@@ -45,6 +46,10 @@ fn run_cli(args: &[String]) -> i32 {
                 action = "once";
                 i += 1;
             }
+            "--check-audio" => {
+                action = "check-audio";
+                i += 1;
+            }
             "--help" | "-h" => {
                 println!(
                     "Shanling UP6 Battery Guard\n\
@@ -54,6 +59,7 @@ fn run_cli(args: &[String]) -> i32 {
                        --once              执行一次自动控电策略并退出\n\
                        --charge-on         强制开启充电\n\
                        --charge-off        强制关闭充电\n\
+                       --check-audio       检测当前 Windows 是否有音频正在播放\n\
                        --mac <MAC>         指定 UP6 蓝牙 MAC 地址"
                 );
                 return 0;
@@ -63,6 +69,19 @@ fn run_cli(args: &[String]) -> i32 {
                 return 2;
             }
         }
+    }
+
+    if action == "check-audio" {
+        return match power::is_audio_playing() {
+            Ok((playing, peak)) => {
+                println!("Audio Playing: {} (peak={:.5})", if playing { "YES" } else { "NO" }, peak);
+                0
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                1
+            }
+        };
     }
 
     let mac_ref = mac_override.as_deref().or(cfg.mac.as_deref());

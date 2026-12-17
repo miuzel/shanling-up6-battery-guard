@@ -30,6 +30,8 @@
   - 放电中（充电关）：默认每 **20 分钟**（`1200s`）巡检一次
   - 充电中（充电开）：默认每 **10 分钟**（`600s`）巡检一次
   - 设备离线重试：默认每 **5 分钟**（`300s`）重试一次
+- **息屏静音外部断电钩子（AFK 联动，可选）**：监听原生 `GUID_CONSOLE_DISPLAY_STATE` 显示器关闭/唤醒事件，结合 WASAPI 音频峰值检测——仅在**显示器自动关闭且当前无音频播放**时执行 `afk_sleep_cmd`，鼠标/键盘唤醒显示器时执行 `afk_wake_cmd`（息屏听歌不会被误触，不改动 UP6 音频参数）。
+  - *实测说明*：UP6 的 XU316 固件在 USB 停流（Thesycon `On when Needed`）或软禁用 USB 时仍保持后端 DAC/耳放供电；如需真正降低 AFK 待机功耗，可搭配支持分口断 5V 的 PPPS USB Hub 与 `uhubctl` 填入 `afk_sleep_cmd` / `afk_wake_cmd`。
 - **原生 Windows 系统托盘**：
   - 动态绘制电池状态图标（绿 = 健康放电、蓝带闪电 = 充电中、橙 = 超出设定区间、灰 = 离线）
   - 悬停显示实时电压、约估电量、充电状态与更新时间；双击立即检测
@@ -105,6 +107,14 @@ silent_routine = true
 
 # 启动时是否开启自动托管
 auto_guard = true
+
+# 显示器自动关闭且无音频播放时的外部断电/通电钩子（默认留空不生效）
+# 配合支持分口断 5V 的 PPPS USB Hub + uhubctl，可物理切断 5V 让 UP6 退出 USB DAC 省电
+afk_hook_enabled = true
+afk_silence_delay_secs = 15
+afk_audio_check_secs = 30
+afk_sleep_cmd =
+afk_wake_cmd =
 ```
 
 修改 `config.ini` 后，在托盘右键点击 **「立即检测 (刷新配置)」** 即可生效，无需重启。
@@ -163,9 +173,11 @@ UP6 内部采用 **XMOS XU316（USB Audio）+ Qualcomm QCC5125（蓝牙与整机
 │       ├── main.rs           # 入口与 CLI 模式
 │       ├── gaia.rs           # Winsock2 RFCOMM + GAIA 协议客户端
 │       ├── config.rs         # 配置解析、电压滞回策略与日志轮转
+│       ├── power.rs          # 显示器休眠监听、WASAPI 音频检测与外部命令钩子
 │       └── tray.rs           # 原生 Win32 托盘、动态图标、菜单与开机自启
 └── tools/                    # 零依赖 Python 硬件探测与协议验证脚本
     ├── up6_gaia_probe.py     # UP6 GAIA 电压查询与充断电验证 CLI
+    ├── tusbaudio_streaming.py# Shanling/Thesycon 驱动 Always On / On when Needed 切换工具
     ├── probe_bt_classic.py   # Windows 已配对蓝牙经典设备扫描
     ├── probe_devices.py      # Windows USB / HID / 蓝牙设备枚举
     ├── probe_shanling_hid.py # UP6 USB HID 描述符与 Report Caps 读取

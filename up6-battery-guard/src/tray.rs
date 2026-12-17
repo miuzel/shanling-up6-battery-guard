@@ -1,11 +1,15 @@
 use crate::config::{append_log, local_timestamp_string, Config};
 use crate::gaia::{resolve_target_addr, GaiaSession, Up6Status};
+use crate::power::{
+    self, PowerBroadcastSetting, DEVICE_NOTIFY_WINDOW_HANDLE, GUID_CONSOLE_DISPLAY_STATE,
+    PBT_POWERSETTINGCHANGE, WM_POWERBROADCAST,
+};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---- Win32 constants ----
 const WM_DESTROY: u32 = 0x0002;
@@ -56,6 +60,7 @@ const IDM_OPEN_CONFIG: usize = 1006;
 const IDM_OPEN_LOG: usize = 1007;
 const IDM_EXIT: usize = 1008;
 const IDM_TOGGLE_SILENT_ROUTINE: usize = 1009;
+const IDM_TOGGLE_AFK_HOOK: usize = 1010;
 
 #[repr(C)]
 struct Point {
@@ -267,6 +272,8 @@ enum WorkerCmd {
     ForceCharge(bool),
     SetAutoGuard(bool),
     SetSilentRoutine(bool),
+    SetAfkHookEnabled(bool),
+    DisplayStateChanged(bool),
     Quit,
 }
 
@@ -283,6 +290,7 @@ struct AppSnapshot {
     last_error: Option<String>,
     last_checked: String,
     auto_guard: bool,
+    in_afk_sleep: bool,
     cfg: Config,
     pending_balloon: Option<BalloonNotice>,
 }
@@ -292,6 +300,7 @@ struct UiContext {
     tx: Sender<WorkerCmd>,
     taskbar_created_msg: u32,
     current_icon: Mutex<usize>, // stores HICON as usize
+    power_notify: Mutex<usize>, // stores HPOWERNOTIFY as usize
 }
 
 static UI_CTX: OnceLock<UiContext> = OnceLock::new();
@@ -529,7 +538,13 @@ fn update_tray_icon(hwnd: *mut c_void, add: bool) {
             }
             None => IconVisual::Offline,
         };
-        let mode_str = if snap.auto_guard { "托管中" } else { "已暂停" };
+        let mode_str = if snap.in_afk_sleep {
+            "AFK休眠中"
+        } else if snap.auto_guard {
+            "托管中"
+        } else {
+            "已暂停"
+        };
         let tip = match snap.status {
             Some(st) => format!(
                 "UP6: {:.3}V (~{}%) | 充电: {}\n状态: {} | 更新: {}",
@@ -602,16 +617,18 @@ fn show_context_menu(hwnd: *mut c_void) {
     let Some(ctx) = UI_CTX.get() else {
         return;
     };
-    let (header1, header2, auto_guard, silent_routine) = {
+    let (header1, header2, auto_guard, silent_routine, afk_hook_enabled, has_afk_cmd) = {
         let snap = ctx.snapshot.lock().unwrap();
+        let afk_tag = if snap.in_afk_sleep { " [AFK断电中]" } else { "" };
         let h1 = match snap.status {
             Some(st) => format!(
-                "UP6: {:.3}V (~{}%) | 充电: {}",
+                "UP6: {:.3}V (~{}%) | 充电: {}{}",
                 st.voltage_mv as f32 / 1000.0,
                 st.approx_percent(),
-                if st.charging { "开" } else { "关" }
+                if st.charging { "开" } else { "关" },
+                afk_tag
             ),
-            None => "UP6: 离线 / 等待连接".to_string(),
+            None => format!("UP6: 离线 / 等待连接{afk_tag}"),
         };
         let h2 = format!(
             "阈值: {:.2}V~{:.2}V | 轮询: {}分(放)/{}分(充)",
@@ -620,7 +637,14 @@ fn show_context_menu(hwnd: *mut c_void) {
             snap.cfg.poll_discharge_secs / 60,
             snap.cfg.poll_charge_secs / 60
         );
-        (h1, h2, snap.auto_guard, snap.cfg.silent_routine)
+        (
+            h1,
+            h2,
+            snap.auto_guard,
+            snap.cfg.silent_routine,
+            snap.cfg.afk_hook_enabled,
+            snap.cfg.afk_sleep_cmd.is_some(),
+        )
     };
     let autostart = is_autostart_enabled();
 
@@ -648,6 +672,16 @@ fn show_context_menu(hwnd: *mut c_void) {
             MF_STRING | if silent_routine { MF_CHECKED } else { 0 },
             IDM_TOGGLE_SILENT_ROUTINE,
             "日常切换静默 (仅弹异常告警)",
+        );
+        let afk_label = if has_afk_cmd {
+            "息屏静音外部休眠钩子"
+        } else {
+            "息屏静音外部休眠钩子 (未配置)"
+        };
+        add_item(
+            MF_STRING | if afk_hook_enabled && has_afk_cmd { MF_CHECKED } else { 0 },
+            IDM_TOGGLE_AFK_HOOK,
+            afk_label,
         );
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
 
@@ -694,6 +728,22 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, wparam: usize, l
             }
             0
         }
+        WM_POWERBROADCAST => {
+            if wparam == PBT_POWERSETTINGCHANGE && lparam != 0 {
+                let pbs = &*(lparam as *const PowerBroadcastSetting);
+                if pbs.power_setting == GUID_CONSOLE_DISPLAY_STATE && pbs.data_length >= 1 {
+                    let state = pbs.data[0];
+                    if let Some(ctx) = UI_CTX.get() {
+                        if state == 0 {
+                            let _ = ctx.tx.send(WorkerCmd::DisplayStateChanged(false));
+                        } else if state == 1 {
+                            let _ = ctx.tx.send(WorkerCmd::DisplayStateChanged(true));
+                        }
+                    }
+                }
+            }
+            1
+        }
         WM_REFRESH_UI => {
             update_tray_icon(hwnd, false);
             0
@@ -722,6 +772,17 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, wparam: usize, l
                             append_log(&format!("保存 silent_routine 失败: {e}"));
                         }
                         let _ = ctx.tx.send(WorkerCmd::SetSilentRoutine(next));
+                    }
+                    IDM_TOGGLE_AFK_HOOK => {
+                        let next = {
+                            let mut snap = ctx.snapshot.lock().unwrap();
+                            snap.cfg.afk_hook_enabled = !snap.cfg.afk_hook_enabled;
+                            snap.cfg.afk_hook_enabled
+                        };
+                        if let Err(e) = Config::persist_bool_setting(&Config::config_path(), "afk_hook_enabled", next) {
+                            append_log(&format!("保存 afk_hook_enabled 失败: {e}"));
+                        }
+                        let _ = ctx.tx.send(WorkerCmd::SetAfkHookEnabled(next));
                     }
                     IDM_FORCE_ON => {
                         let _ = ctx.tx.send(WorkerCmd::ForceCharge(true));
@@ -765,6 +826,15 @@ unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, wparam: usize, l
             0
         }
         WM_DESTROY => {
+            if let Some(ctx) = UI_CTX.get() {
+                if let Ok(mut guard) = ctx.power_notify.lock() {
+                    let h = *guard as *mut c_void;
+                    if !h.is_null() {
+                        power::UnregisterPowerSettingNotification(h);
+                        *guard = 0;
+                    }
+                }
+            }
             remove_tray_icon(hwnd);
             PostQuitMessage(0);
             0
@@ -787,9 +857,13 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
     let mut cached_addr: Option<u64> = None;
     let mut charging_history: Vec<u16> = Vec::new();
     let mut alerts = AlertTracker::default();
+    let mut display_on = true;
+    let mut in_afk_sleep = false;
+    let mut audio_playing_logged = false;
+    let mut afk_check_deadline: Option<Instant> = None;
 
     append_log(&format!(
-        "UP6 Battery Guard 启动 | 阈值={}..{}mV | 平台兜底={}次(Δ<={}mV) | 轮询=放电{}s/充电{}s | 自动托管={} | 日常静默={}",
+        "UP6 Battery Guard 启动 | 阈值={}..{}mV | 平台兜底={}次(Δ<={}mV) | 轮询=放电{}s/充电{}s | 自动托管={} | 日常静默={} | AFK钩子={}",
         cfg.charge_on_mv,
         cfg.charge_off_mv,
         cfg.charge_stall_polls,
@@ -797,7 +871,8 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
         cfg.poll_discharge_secs,
         cfg.poll_charge_secs,
         auto_guard,
-        cfg.silent_routine
+        cfg.silent_routine,
+        if cfg.afk_hook_enabled && cfg.afk_sleep_cmd.is_some() { "已配置" } else { "未启用" }
     ));
 
     let run_check = |cfg: &Config,
@@ -1031,6 +1106,93 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
         (final_status, balloon)
     };
 
+    let try_enter_afk_sleep = |cfg: &Config,
+                               in_afk_sleep: &mut bool,
+                               audio_playing_logged: &mut bool,
+                               afk_check_deadline: &mut Option<Instant>|
+     -> Option<BalloonNotice> {
+        let Some(cmd) = cfg.afk_sleep_cmd.as_deref() else {
+            *afk_check_deadline = None;
+            return None;
+        };
+        if *in_afk_sleep || !cfg.afk_hook_enabled {
+            *afk_check_deadline = None;
+            return None;
+        }
+        match power::is_audio_playing() {
+            Ok((true, peak)) => {
+                if !*audio_playing_logged {
+                    append_log(&format!(
+                        "显示器已休眠但检测到音频正在播放 (peak={peak:.4})，暂不执行休眠钩子，{}s 后复检",
+                        cfg.afk_audio_check_secs
+                    ));
+                    *audio_playing_logged = true;
+                }
+                *afk_check_deadline = Some(Instant::now() + Duration::from_secs(cfg.afk_audio_check_secs));
+                return None;
+            }
+            Err(e) => {
+                append_log(&format!("音频活跃检测失败，暂不执行休眠钩子: {e}"));
+                *afk_check_deadline = Some(Instant::now() + Duration::from_secs(cfg.afk_audio_check_secs));
+                return None;
+            }
+            Ok((false, _)) => {}
+        }
+
+        // Confirmed: display OFF + no audio playing => run external AFK sleep hook
+        *afk_check_deadline = None;
+        *audio_playing_logged = false;
+
+        match power::run_hook_command(cmd) {
+            Ok(()) => {
+                *in_afk_sleep = true;
+                append_log(&format!("显示器休眠且静音：已执行外部休眠钩子: {cmd}"));
+                None
+            }
+            Err(e) => {
+                append_log(&format!("AFK 外部休眠钩子执行失败: {e}"));
+                if cfg.notify {
+                    Some(BalloonNotice {
+                        title: "Shanling UP6 AFK 钩子失败".to_string(),
+                        body: e,
+                        flags: NIIF_WARNING,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+    };
+
+    let wake_from_afk = |cfg: &Config, in_afk_sleep: &mut bool| -> Option<BalloonNotice> {
+        if !*in_afk_sleep {
+            return None;
+        }
+        *in_afk_sleep = false;
+        if let Some(cmd) = cfg.afk_wake_cmd.as_deref() {
+            match power::run_hook_command(cmd) {
+                Ok(()) => {
+                    append_log(&format!("显示器唤醒：已执行外部唤醒钩子: {cmd}"));
+                    None
+                }
+                Err(e) => {
+                    append_log(&format!("显示器唤醒外部钩子执行失败: {e}"));
+                    if cfg.notify {
+                        Some(BalloonNotice {
+                            title: "Shanling UP6 唤醒钩子失败".to_string(),
+                            body: e,
+                            flags: NIIF_ERROR,
+                        })
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        }
+    };
+
     let mut next_force: Option<bool> = None;
     loop {
         let (res, mut balloon) = run_check(
@@ -1076,6 +1238,7 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
             let mut snap = snapshot.lock().unwrap();
             snap.cfg = cfg.clone();
             snap.auto_guard = auto_guard;
+            snap.in_afk_sleep = in_afk_sleep;
             snap.last_checked = local_timestamp_string()
                 .split_whitespace()
                 .nth(1)
@@ -1099,11 +1262,35 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
             PostMessageW(hwnd_raw as *mut c_void, WM_REFRESH_UI, 0, 0);
         }
 
-        // Wait until next scheduled poll or user action (loop handles non-polling toggles cleanly)
-        let deadline = std::time::Instant::now() + Duration::from_secs(next_wait_secs);
+        // Wait until next scheduled battery poll, AFK audio check, or user command
+        let poll_deadline = Instant::now() + Duration::from_secs(next_wait_secs);
         loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let now = Instant::now();
+            let next_target = match afk_check_deadline {
+                Some(ad) if ad < poll_deadline => ad,
+                _ => poll_deadline,
+            };
+            let remaining = next_target.saturating_duration_since(now);
             if remaining.is_zero() {
+                if afk_check_deadline.map(|ad| ad <= now).unwrap_or(false) {
+                    let afk_notice = try_enter_afk_sleep(
+                        &cfg,
+                        &mut in_afk_sleep,
+                        &mut audio_playing_logged,
+                        &mut afk_check_deadline,
+                    );
+                    {
+                        let mut snap = snapshot.lock().unwrap();
+                        snap.in_afk_sleep = in_afk_sleep;
+                        if afk_notice.is_some() {
+                            snap.pending_balloon = afk_notice;
+                        }
+                    }
+                    unsafe {
+                        PostMessageW(hwnd_raw as *mut c_void, WM_REFRESH_UI, 0, 0);
+                    }
+                    continue;
+                }
                 break;
             }
             match rx.recv_timeout(remaining) {
@@ -1127,7 +1314,7 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
                         PostMessageW(hwnd_raw as *mut c_void, WM_REFRESH_UI, 0, 0);
                     }
                     if en {
-                        break; // Re-evaluate immediately when re-enabling auto-guard
+                        break;
                     }
                 }
                 Ok(WorkerCmd::SetSilentRoutine(silent)) => {
@@ -1137,11 +1324,67 @@ fn worker_loop(hwnd_raw: usize, snapshot: Arc<Mutex<AppSnapshot>>, rx: Receiver<
                         if silent { "静默(仅弹异常告警)" } else { "全部通知" }
                     ));
                 }
+                Ok(WorkerCmd::SetAfkHookEnabled(enabled)) => {
+                    cfg.afk_hook_enabled = enabled;
+                    append_log(&format!(
+                        "息屏静音外部休眠钩子: {}",
+                        if enabled { "已开启" } else { "已关闭" }
+                    ));
+                    if !enabled && in_afk_sleep {
+                        let n = wake_from_afk(&cfg, &mut in_afk_sleep);
+                        {
+                            let mut snap = snapshot.lock().unwrap();
+                            snap.in_afk_sleep = in_afk_sleep;
+                            if n.is_some() {
+                                snap.pending_balloon = n;
+                            }
+                        }
+                        unsafe {
+                            PostMessageW(hwnd_raw as *mut c_void, WM_REFRESH_UI, 0, 0);
+                        }
+                    }
+                }
+                Ok(WorkerCmd::DisplayStateChanged(is_on)) => {
+                    if is_on == display_on {
+                        continue;
+                    }
+                    display_on = is_on;
+                    if !is_on {
+                        audio_playing_logged = false;
+                        if cfg.afk_hook_enabled && cfg.afk_sleep_cmd.is_some() && !in_afk_sleep {
+                            append_log(&format!(
+                                "检测到显示器已关闭，{}s 后检查音频并决定是否执行休眠钩子",
+                                cfg.afk_silence_delay_secs
+                            ));
+                            afk_check_deadline =
+                                Some(Instant::now() + Duration::from_secs(cfg.afk_silence_delay_secs));
+                        }
+                    } else {
+                        afk_check_deadline = None;
+                        audio_playing_logged = false;
+                        if in_afk_sleep {
+                            let wake_notice = wake_from_afk(&cfg, &mut in_afk_sleep);
+                            {
+                                let mut snap = snapshot.lock().unwrap();
+                                snap.in_afk_sleep = in_afk_sleep;
+                                if wake_notice.is_some() {
+                                    snap.pending_balloon = wake_notice;
+                                }
+                            }
+                            unsafe {
+                                PostMessageW(hwnd_raw as *mut c_void, WM_REFRESH_UI, 0, 0);
+                            }
+                        }
+                    }
+                }
                 Ok(WorkerCmd::Quit) | Err(RecvTimeoutError::Disconnected) => {
+                    if in_afk_sleep {
+                        let _ = wake_from_afk(&cfg, &mut in_afk_sleep);
+                    }
                     append_log("UP6 Battery Guard 退出");
                     return;
                 }
-                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
     }
@@ -1208,9 +1451,18 @@ pub fn run_tray_app() -> Result<(), String> {
         last_error: Some("初始化检测中...".to_string()),
         last_checked: "--:--:--".to_string(),
         auto_guard: cfg.auto_guard,
+        in_afk_sleep: false,
         cfg,
         pending_balloon: None,
     }));
+
+    let h_power = unsafe {
+        power::RegisterPowerSettingNotification(
+            hwnd,
+            &GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        )
+    };
 
     let (tx, rx) = mpsc::channel();
     let _ = UI_CTX.set(UiContext {
@@ -1218,6 +1470,7 @@ pub fn run_tray_app() -> Result<(), String> {
         tx,
         taskbar_created_msg,
         current_icon: Mutex::new(0),
+        power_notify: Mutex::new(h_power as usize),
     });
 
     update_tray_icon(hwnd, true);

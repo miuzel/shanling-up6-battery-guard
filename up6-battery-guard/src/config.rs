@@ -28,6 +28,17 @@ pub struct Config {
     pub silent_routine: bool,
     /// Start with automatic charge guard enabled.
     pub auto_guard: bool,
+    /// Enable external AFK sleep/wake hook when Windows display turns off and no audio is playing.
+    /// No-op unless `afk_sleep_cmd` is configured.
+    pub afk_hook_enabled: bool,
+    /// Seconds to wait after display-off before confirming silence & running `afk_sleep_cmd`.
+    pub afk_silence_delay_secs: u64,
+    /// Re-check interval (seconds) when display is off while audio is still playing.
+    pub afk_audio_check_secs: u64,
+    /// Optional external command executed on AFK sleep (e.g. `uhubctl -l 1-1 -p 2 -a off` for PPPS USB hub).
+    pub afk_sleep_cmd: Option<String>,
+    /// Optional external command executed on display wake (e.g. `uhubctl -l 1-1 -p 2 -a on`).
+    pub afk_wake_cmd: Option<String>,
 }
 
 impl Default for Config {
@@ -44,6 +55,11 @@ impl Default for Config {
             notify: true,
             silent_routine: true,
             auto_guard: true,
+            afk_hook_enabled: true,
+            afk_silence_delay_secs: 15,
+            afk_audio_check_secs: 30,
+            afk_sleep_cmd: None,
+            afk_wake_cmd: None,
         }
     }
 }
@@ -145,6 +161,25 @@ impl Config {
                 "auto_guard" => {
                     cfg.auto_guard = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
                 }
+                "afk_hook_enabled" => {
+                    cfg.afk_hook_enabled = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+                }
+                "afk_silence_delay_secs" => {
+                    if let Ok(n) = val.parse::<u64>() {
+                        cfg.afk_silence_delay_secs = n.clamp(2, 600);
+                    }
+                }
+                "afk_audio_check_secs" => {
+                    if let Ok(n) = val.parse::<u64>() {
+                        cfg.afk_audio_check_secs = n.clamp(5, 600);
+                    }
+                }
+                "afk_sleep_cmd" => {
+                    cfg.afk_sleep_cmd = if val.is_empty() { None } else { Some(val.to_string()) };
+                }
+                "afk_wake_cmd" => {
+                    cfg.afk_wake_cmd = if val.is_empty() { None } else { Some(val.to_string()) };
+                }
                 _ => {}
             }
         }
@@ -190,6 +225,16 @@ silent_routine = {silent_routine}
 
 # 启动时是否开启自动托管 (true / false)
 auto_guard = {auto_guard}
+
+# 显示器自动关闭且无音频播放时的外部断电/通电钩子（默认留空不生效）
+# 配合支持分口断 5V 的 PPPS USB Hub + uhubctl，可在息屏静音时物理切断 5V 让 UP6 退出 USB DAC 省电，鼠标唤醒时自动通电恢复
+# 示例: afk_sleep_cmd = uhubctl -l 1-1 -p 2 -a off
+# 示例: afk_wake_cmd  = uhubctl -l 1-1 -p 2 -a on
+afk_hook_enabled = {afk_hook_enabled}
+afk_silence_delay_secs = {afk_delay}
+afk_audio_check_secs = {afk_audio_chk}
+afk_sleep_cmd = {afk_sleep_cmd}
+afk_wake_cmd = {afk_wake_cmd}
 ",
             mac = mac_str,
             off = self.charge_off_mv,
@@ -202,6 +247,11 @@ auto_guard = {auto_guard}
             notify = self.notify,
             silent_routine = self.silent_routine,
             auto_guard = self.auto_guard,
+            afk_hook_enabled = self.afk_hook_enabled,
+            afk_delay = self.afk_silence_delay_secs,
+            afk_audio_chk = self.afk_audio_check_secs,
+            afk_sleep_cmd = self.afk_sleep_cmd.as_deref().unwrap_or(""),
+            afk_wake_cmd = self.afk_wake_cmd.as_deref().unwrap_or(""),
         );
         fs::write(path, text)
     }
@@ -232,15 +282,15 @@ auto_guard = {auto_guard}
         min_v >= floor_mv && max_v.saturating_sub(min_v) <= self.charge_stall_delta_mv
     }
 
-    /// Persist a boolean key in config.ini without losing user comments or other settings.
-    pub fn persist_bool_setting(path: &Path, key: &str, value: bool) -> std::io::Result<()> {
-        let val_str = if value { "true" } else { "false" };
+    /// Persist a key=value setting in config.ini without losing user comments or other settings.
+    pub fn persist_str_setting(path: &Path, key: &str, val_str: &str) -> std::io::Result<()> {
         if !path.exists() {
             let mut def = Self::default();
-            if key == "silent_routine" {
-                def.silent_routine = value;
-            } else if key == "auto_guard" {
-                def.auto_guard = value;
+            match key {
+                "silent_routine" => def.silent_routine = val_str == "true",
+                "auto_guard" => def.auto_guard = val_str == "true",
+                "afk_hook_enabled" => def.afk_hook_enabled = val_str == "true",
+                _ => {}
             }
             return def.write_template(path);
         }
@@ -267,6 +317,10 @@ auto_guard = {auto_guard}
         let mut joined = out_lines.join("\n");
         joined.push('\n');
         fs::write(path, joined)
+    }
+
+    pub fn persist_bool_setting(path: &Path, key: &str, value: bool) -> std::io::Result<()> {
+        Self::persist_str_setting(path, key, if value { "true" } else { "false" })
     }
 }
 
@@ -369,6 +423,10 @@ mod tests {
             poll_charge_secs = 900
             notify = false
             silent_routine = false
+            afk_hook_enabled = false
+            afk_silence_delay_secs = 20
+            afk_sleep_cmd = uhubctl -a off
+            afk_wake_cmd = uhubctl -a on
         ";
         let cfg = Config::parse(txt);
         assert_eq!(cfg.mac.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
@@ -378,6 +436,10 @@ mod tests {
         assert_eq!(cfg.poll_charge_secs, 900);
         assert!(!cfg.notify);
         assert!(!cfg.silent_routine);
+        assert!(!cfg.afk_hook_enabled);
+        assert_eq!(cfg.afk_silence_delay_secs, 20);
+        assert_eq!(cfg.afk_sleep_cmd.as_deref(), Some("uhubctl -a off"));
+        assert_eq!(cfg.afk_wake_cmd.as_deref(), Some("uhubctl -a on"));
     }
 
     #[test]
